@@ -30,20 +30,12 @@ jobs:
       # Running that check inside shared Rust CI keeps it under rust / Required
       # and gives it the same locked, all-target, all-feature policy as peers.
       msrv-toolchain: "1.88"
-      # cargo-audit scans optional packages recorded in Cargo.lock even when no
-      # build can reach them. ssh-key declares RSA and the NIST curve crates
-      # (p256/p384/p521, hence elliptic-curve and crypto-bigint) as optional,
-      # while this repo enables only ECDSA plus std; RUSTSEC-2023-0071 also has
-      # no fixed release, and RUSTSEC-2026-0387 is fixed only in crypto-bigint
-      # >=0.7.6, which the locked elliptic-curve 0.13 stack cannot use (it pins
-      # crypto-bigint 0.5) and which otherwise arrives only via the pre-release
-      # ssh-key 0.7.0-rc series. The setup guard below re-proves on every PR
-      # and push that RSA and crypto-bigint stay unreachable; these scheduled
-      # advisory exceptions are only safe while it keeps passing. Remove the
-      # RUSTSEC-2026-0387 ignore once a stable ssh-key release reaches
-      # crypto-bigint >=0.7.6 via elliptic-curve >=0.14, or whenever the
-      # guard fires.
-      audit-command: cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387
+      # ssh-key 0.7 dropped RSA and crypto-bigint from Cargo.lock entirely
+      # (they were lockfile-only optional packages under 0.6, carried under
+      # RUSTSEC-2023-0071 / RUSTSEC-2026-0387 ignores), so cargo-audit needs
+      # no ignores. The setup guard below still re-proves on every PR and
+      # push that neither package becomes reachable again.
+      audit-command: cargo audit --file Cargo.lock
       setup-command: |
         as_root() {
           if [ "$(id -u)" -eq 0 ]; then
@@ -68,22 +60,29 @@ jobs:
             ;;
         esac
 
-        # RustSec now runs on every Rust CI event, but its narrow ignores cannot
-        # prove the premise that makes those exceptions safe. Enforce that
-        # premise independently: if any target or root feature makes RSA or
-        # crypto-bigint reachable, fail before tests even though cargo-audit
-        # was told to ignore the advisories.
+        # Enforce the premise behind the audit policy independently: if any
+        # target or root feature makes RSA or crypto-bigint reachable, fail
+        # before tests. Neither package is in Cargo.lock under ssh-key 0.7,
+        # and `cargo tree -i` errors on a package the lock does not record,
+        # so only query packages the lock actually contains; a lock that
+        # regains either package is queried and must show it unreachable.
         # `-q` drops cargo's "nothing to print" warning in the passing case;
         # the tree itself and resolution errors still print.
-        rsa_paths=$(cargo tree -q --locked --all-features --target all -i rsa)
+        rsa_paths=
+        if grep -qx 'name = "rsa"' Cargo.lock; then
+          rsa_paths=$(cargo tree -q --locked --all-features --target all -i rsa)
+        fi
         if [[ -n "$rsa_paths" ]]; then
-          printf '%s\n' 'RSA is active; remove the RustSec exception and address RUSTSEC-2023-0071' >&2
+          printf '%s\n' 'RSA is active; address RUSTSEC-2023-0071 before enabling it' >&2
           printf '%s\n' "$rsa_paths" >&2
           exit 1
         fi
-        crypto_bigint_paths=$(cargo tree -q --locked --all-features --target all -i crypto-bigint)
+        crypto_bigint_paths=
+        if grep -qx 'name = "crypto-bigint"' Cargo.lock; then
+          crypto_bigint_paths=$(cargo tree -q --locked --all-features --target all -i crypto-bigint)
+        fi
         if [[ -n "$crypto_bigint_paths" ]]; then
-          printf '%s\n' 'crypto-bigint is active; remove the RustSec exception and address RUSTSEC-2026-0387' >&2
+          printf '%s\n' 'crypto-bigint is active; address RUSTSEC-2026-0387 before enabling it' >&2
           printf '%s\n' "$crypto_bigint_paths" >&2
           exit 1
         fi
