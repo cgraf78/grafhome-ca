@@ -32,7 +32,8 @@ rustix = { version = "1.1.2", features = ["fs", "process", "system", "termios"] 
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = { version = "0.11.0", default-features = false }
-ssh-key = { version = "0.7.0", default-features = false, features = ["ecdsa", "std"] }
+# ssh-key 0.7 made `sha2` opt-in; `PublicKey::fingerprint` is gated on it.
+ssh-key = { version = "0.7.0", default-features = false, features = ["ecdsa", "sha2", "std"] }
 tempfile = "3.23.0"
 thiserror = "2.0.17"
 time = { version = "0.3.47", features = ["formatting", "parsing"] }

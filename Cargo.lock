@@ -1231,6 +1231,7 @@ dependencies = [
  "ctutils",
  "ml-dsa",
  "sec1",
+ "sha2",
  "signature",
  "ssh-cipher",
  "ssh-encoding",
