@@ -3,4 +3,4 @@
 # default branch. Cargo does not read the file in this folder: local builds keep
 # their own compiler.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
