@@ -21,7 +21,7 @@ env:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
     with:
       # Full matrix on every PR: scheduled-only legs let main break
       # silently between daily runs and cannot validate their fixes.
@@ -117,11 +117,12 @@ jobs:
         test -f "$install_root/data/cgraf78/grafhome-ca/schemas/policy/revocations.schema.json"
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@74167607985d87fb75644c8d6ba2b22b74b83cd5
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
     with:
       matrix-set: full
       profiles: base
       shellcheck-inventory-path: .github/shellcheck-files.txt
+      checkrun: true
       test-command: |
         set -euo pipefail
         tests/shell/install-test
@@ -146,7 +147,7 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This
       # gate verifies every unavoidable action literal and all vendored release
       # scripts still match that single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@74167607985d87fb75644c8d6ba2b22b74b83cd5
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
 
   # These jobs exercise grafhome-ca product behavior against real OpenSSH and
   # Smallstep packages. They remain caller-owned because putting product
@@ -166,7 +167,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@74167607985d87fb75644c8d6ba2b22b74b83cd5
+        uses: cgraf78/actions/.github/actions/rust-toolchain@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
 
       - name: Install OpenSSH server
         shell: bash
@@ -197,7 +198,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@74167607985d87fb75644c8d6ba2b22b74b83cd5
+        uses: cgraf78/actions/.github/actions/rust-toolchain@d2b2924283d8fde87db3e0b8bb5cd702038a9f5e
 
       - name: Install Smallstep packages
         shell: bash
