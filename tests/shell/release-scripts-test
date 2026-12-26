@@ -167,7 +167,7 @@ cargo_msrv=$(sed -n 's/^rust-version = "\([^"]*\)"$/\1/p' "$repo_root/Cargo.toml
 [[ "$ci_workflow" == *"setup-command: |"*"crypto_bigint_paths=\$(cargo tree -q --locked --all-features --target all -i crypto-bigint)"*"if [[ -n \"\$crypto_bigint_paths\" ]]"*"exit 1"* ]] ||
   fail "Rust CI setup must fail closed when crypto-bigint becomes reachable"
 [[ "$ci_workflow" == *'audit-command: cargo audit --file Cargo.lock'* &&
-   "$ci_workflow" != *'--ignore RUSTSEC-'* ]] ||
+  "$ci_workflow" != *'--ignore RUSTSEC-'* ]] ||
   fail "RustSec must run without advisory ignores"
 [[ "$ci_workflow" != *'clippy-command:'* ]] ||
   fail "ci workflow must inherit the shared Clippy policy"
