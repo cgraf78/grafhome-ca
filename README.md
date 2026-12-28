@@ -502,7 +502,11 @@ probe never uses the endpoint's policy `address`, so a client away from the
 site network follows the same name as renewal. Unexpected local socket errors
 remain visible unless another resolved address reported an outage;
 configuration, trust, and renewal errors always do. An advisory per-scope
-lock prevents overlapping renewal runs. `grafhome-ca` installs no schedule;
+lock prevents overlapping renewal runs. A new certificate is signed apart and
+then renamed into place, so a failed run leaves the old one. When `sshd` cannot
+be validated or reloaded after a host renewal, every later run tries again and
+reports the failure, because a running server may still present the old
+certificate. `grafhome-ca` installs no schedule;
 run these hourly from cron or a systemd timer. User enrollment
 stores the password in macOS Keychain on macOS. On Linux it uses an encrypted
 systemd credential and also stores the password in Secret Service when
