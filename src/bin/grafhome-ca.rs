@@ -940,22 +940,33 @@ fn run() -> grafhome_ca::Result<()> {
             // loaded. Its error must not keep this run from renewing: a server
             // that reads the file per connection still needs a valid one.
             let pending_reload = complete_pending_reload(&model, quiet);
-            if if_reachable && !ca_api_reachable(&model)? {
-                return pending_reload;
+            let renewed = (|| {
+                if if_reachable && !ca_api_reachable(&model)? {
+                    return Ok(false);
+                }
+                if if_enrolled && !status(&model, None, Some(&host), true, false)? {
+                    return Ok(false);
+                }
+                let step_bin = root_step_bin(&model)?;
+                if !ssh_certificate_needs_renewal(
+                    &step_bin,
+                    host_program(&model, HOST_SSH_KEYGEN_BIN, "ssh-keygen"),
+                    &host_cert_path(&model),
+                )? {
+                    return Ok(false);
+                }
+                renew_host(&model, &host, quiet).map(|()| true)
+            })();
+            match (renewed, pending_reload) {
+                // A successful renewal includes the reload that was pending.
+                (Ok(true), _) => Ok(()),
+                (Ok(false), pending_reload) => pending_reload,
+                (Err(error), Ok(())) => Err(error),
+                (Err(error), Err(pending_reload)) => {
+                    eprintln!("grafhome-ca: {pending_reload}");
+                    Err(error)
+                }
             }
-            if if_enrolled && !status(&model, None, Some(&host), true, false)? {
-                return pending_reload;
-            }
-            let step_bin = root_step_bin(&model)?;
-            if !ssh_certificate_needs_renewal(
-                &step_bin,
-                host_program(&model, HOST_SSH_KEYGEN_BIN, "ssh-keygen"),
-                &host_cert_path(&model),
-            )? {
-                return pending_reload;
-            }
-            // A successful renewal includes the reload that was pending.
-            renew_host(&model, &host, quiet)
         }
         Command::Enroll {
             command:
@@ -5650,16 +5661,23 @@ fn load_published_host_certificate(model: &SiteModel, quiet: bool) -> grafhome_c
 
 /// Whether an SSH service runs, and `true` when that cannot be told.
 fn ssh_server_active(model: &SiteModel) -> bool {
-    if model.deployment.values.contains_key(HOST_SSH_RELOAD_BIN) {
-        return true;
+    if let Some(sv) = model.deployment.values.get(HOST_SSH_RELOAD_BIN) {
+        return process(sv)
+            .env("SVDIR", &model.deployment.values[HOST_SSH_SERVICE_DIR])
+            .arg("status")
+            .arg("sshd")
+            .output()
+            .map_or(true, |output| output.stdout.starts_with(b"run:"));
     }
+    // 3 is an inactive unit and 4 an unknown one. Any other failure, such as an
+    // unreachable systemd, says nothing about the server.
     ["sshd.service", "ssh.service"].into_iter().any(|unit| {
         process("systemctl")
             .arg("is-active")
             .arg("--quiet")
             .arg(unit)
             .output()
-            .map_or(true, |output| output.status.success())
+            .map_or(true, |output| !matches!(output.status.code(), Some(3 | 4)))
     })
 }
 
@@ -7405,7 +7423,6 @@ fn backend_command_error(stderr: &[u8], fallback: &str, redactions: &[&str]) -> 
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
 fn remove_file_if_present(path: &Path) -> grafhome_ca::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),

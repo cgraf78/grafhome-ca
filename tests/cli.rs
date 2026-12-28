@@ -542,15 +542,15 @@ case "$1 $2" in
       printf 'simulated write failure token=%s\n' "$token" >&2
       exit 42
     fi
-    if [ "${FAKE_REQUIRE_PRIOR_HOST_CERT_MODE:-}" = "1" ] && [ -e "$cert" ]; then
-      permissions=$(LC_ALL=C ls -ld "$cert" | cut -c 1-10)
+    if [ -e "${FAKE_CHECK_LIVE_CERT_MODE:-}" ]; then
+      permissions=$(LC_ALL=C ls -ld "$FAKE_CHECK_LIVE_CERT_MODE" | cut -c 1-10)
       if [ "$permissions" != "-rw-r--r--" ]; then
         printf 'prior host certificate mode was %s, expected -rw-r--r--\n' "$permissions" >&2
         exit 43
       fi
     fi
-    printf 'cert token=%s\n' "$token" > "$cert"
-    chmod 0666 "$cert"
+    # Not chmod: a fake one comes first on PATH.
+    (umask 0; printf 'cert token=%s\n' "$token" > "$cert")
     printf 'signed %s\n' "$cert"
     ;;
   "ssh config")
@@ -818,6 +818,10 @@ if [ "${FAKE_SYSTEMCTL_IS_ACTIVE_FAIL_ONCE:-}" = "1" ] && [ "$1" = "is-active" ]
   touch "$FAKE_LOG.is_active_failed"
   exit 3
 fi
+if [ "${FAKE_SYSTEMCTL_BUS_DOWN:-}" = "1" ]; then
+  printf 'Failed to connect to bus\n' >&2
+  exit 1
+fi
 if [ "${FAKE_SYSTEMCTL_SSH_INACTIVE:-}" = "1" ]; then
   case "$1" in reload) exit 5 ;; is-active) exit 3 ;; esac
 fi
@@ -846,6 +850,10 @@ fi
         r#"#!/bin/sh
 set -eu
 printf 'sv args=%s\n' "$*" >> "$FAKE_LOG"
+if [ "${FAKE_SV_DOWN:-}" = "1" ]; then
+  printf 'warning: sshd: unable to open supervise/ok: file does not exist\n'
+  exit 1
+fi
 "#,
     );
     write_executable(
@@ -2518,6 +2526,25 @@ fn termux_owner_creates_and_renews_host_enrollment_under_home() {
     assert!(log.contains("ca token proxy-host --ssh --host"));
     assert!(log.contains("sv args=hup sshd"));
     assert!(!log.contains("systemctl args="));
+
+    // A supervisor that is down is reported once, not on every later run.
+    for (fresh, succeeds) in [("0", false), ("1", true)] {
+        let output = Command::cargo_bin("grafhome-ca")
+            .unwrap()
+            .args(["ssh", "renew", "host", "--quiet", "--config-root"])
+            .arg(&config_root)
+            .env("HOME", &home)
+            .env("PREFIX", &prefix)
+            .env("TERMUX_VERSION", "0.118-test")
+            .env("GRAFHOME_CA_LOCAL_HOST", "proxy-host")
+            .env("PATH", &bin)
+            .env("FAKE_LOG", &fixture.log)
+            .env("FAKE_SV_DOWN", "1")
+            .env("FAKE_CERT_FRESH", fresh)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), succeeds, "fresh={fresh}");
+    }
 }
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -5848,6 +5875,66 @@ fn renew_host_reports_a_stopped_server_once() {
         .stderr("");
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_retries_after_systemd_could_not_be_reached() {
+    // An unanswered question about the server is not a stopped server.
+    let (_dir, fixture, _) = host_renewal_fixture();
+    renew_host_command(&fixture)
+        .env("FAKE_SYSTEMCTL_BUS_DOWN", "1")
+        .assert()
+        .failure();
+    take_log(&fixture);
+    renew_host_command(&fixture)
+        .env("FAKE_CERT_FRESH", "1")
+        .assert()
+        .success();
+    assert!(take_log(&fixture).contains("systemctl args=reload"));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_reports_both_a_failed_reload_and_a_failed_renewal() {
+    let (_dir, fixture, _) = host_renewal_fixture();
+    let mut failing = renew_host_command(&fixture);
+    failing.env("FAKE_SSHD_FAIL", "1");
+    failing.assert().failure();
+    failing
+        .env("FAKE_STEP_FAIL", "ssh-certificate")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "simulated sshd validation failure",
+        ))
+        .stderr(predicate::str::contains("simulated failure"));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_expects_no_reload_when_nothing_was_published() {
+    let (dir, fixture, _) = host_renewal_fixture();
+    // A folder of its own, so that only the certificate cannot be written.
+    let keys = dir.path().join("keys");
+    fs::create_dir(&keys).unwrap();
+    fs::write(keys.join("host.pub"), format!("{VALID_SSH_KEY}\n")).unwrap();
+    let deployment = fixture.config_root.join("config/deployment.env");
+    let text = fs::read_to_string(&deployment).unwrap().replace(
+        &format!("GRAFHOME_CA_HOST_KEY_PATH={}", fixture.host_key.display()),
+        &format!("GRAFHOME_CA_HOST_KEY_PATH={}", keys.join("host").display()),
+    );
+    fs::write(&deployment, text).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o500)).unwrap();
+    renew_host_command(&fixture).assert().failure();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    take_log(&fixture);
+
+    renew_host_command(&fixture)
+        .env("FAKE_CERT_FRESH", "1")
+        .assert()
+        .success();
+    assert!(!take_log(&fixture).contains("systemctl args=reload"));
+}
+
 /// Names that a renewal creates and must take away again.
 #[cfg(unix)]
 fn renewal_leftovers(folder: &Path) -> Vec<String> {
@@ -5964,13 +6051,19 @@ fn renew_user_writes_through_a_symlinked_certificate() {
 #[cfg(unix)]
 #[test]
 fn renew_host_refuses_a_certificate_path_that_is_no_file() {
-    let (_dir, fixture, certificate) = host_renewal_fixture();
+    let (dir, fixture, certificate) = host_renewal_fixture();
+    let refused = || {
+        renew_host_command(&fixture)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("must be a regular file"));
+        assert!(!take_log(&fixture).contains("ca token"));
+    };
     fs::create_dir(&certificate).unwrap();
-    renew_host_command(&fixture)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("must be a regular file"));
-    assert!(!take_log(&fixture).contains("ca token"));
+    refused();
+    fs::remove_dir(&certificate).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("elsewhere"), &certificate).unwrap();
+    refused();
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -5997,7 +6090,10 @@ fn enroll_host_waits_for_grant_and_completes_in_one_invocation() {
         .arg("proxy-host")
         .env("PATH", prepend_path(&fixture.fake_bin))
         .env("FAKE_LOG", &fixture.log)
-        .env("FAKE_REQUIRE_PRIOR_HOST_CERT_MODE", "1")
+        .env(
+            "FAKE_CHECK_LIVE_CERT_MODE",
+            format!("{}-cert.pub", fixture.host_key.display()),
+        )
         .env("GRAFHOME_CA_INSTALL_ROOT", &install_root)
         .write_stdin(format!("GRANT:{grant}\n"))
         .assert()
@@ -6067,7 +6163,10 @@ fn enroll_host_waits_for_grant_and_completes_in_one_invocation_macos() {
         .arg("proxy-host")
         .env("PATH", prepend_path(&fixture.fake_bin))
         .env("FAKE_LOG", &fixture.log)
-        .env("FAKE_REQUIRE_PRIOR_HOST_CERT_MODE", "1")
+        .env(
+            "FAKE_CHECK_LIVE_CERT_MODE",
+            format!("{}-cert.pub", fixture.host_key.display()),
+        )
         .env("GRAFHOME_CA_INSTALL_ROOT", &install_root)
         .write_stdin(format!("GRANT:{grant}\n"))
         .assert()
