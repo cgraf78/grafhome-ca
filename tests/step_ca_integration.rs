@@ -1014,7 +1014,21 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
         enrolled_user_key,
     } = context;
     let public_dir = temp.join("public");
-    let public_files = grafhome_ca::public_material::collect(model).unwrap();
+    // The library starts `step` from this process, which has no home for it.
+    let step_with_home = temp.join("step-with-home");
+    write_executable(
+        &step_with_home,
+        &format!(
+            "#!/bin/sh\nHOME='{}' exec step \"$@\"\n",
+            env!("CARGO_TARGET_TMPDIR")
+        ),
+    );
+    let mut model = model.clone();
+    model.deployment.values.insert(
+        "GRAFHOME_CA_ROOT_STEP_BIN".to_owned(),
+        step_with_home.display().to_string(),
+    );
+    let public_files = grafhome_ca::public_material::collect(&model).unwrap();
     grafhome_ca::public_material::write(&public_files, &public_dir).unwrap();
     let fingerprint = std::fs::read_to_string(public_dir.join("root_fingerprint")).unwrap();
     let known_hosts = std::fs::read_to_string(public_dir.join("ssh_known_hosts")).unwrap();
