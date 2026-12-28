@@ -57,6 +57,13 @@ real site data.
 
 ## Test isolation
 
+- `.cargo/config.toml` starts every test binary through
+  `tests/lib/clean-env.sh`, and each `tests/shell/*-test` loads it as its first
+  command. A test gets listed variables only, a `HOME` below which nothing can
+  exist, no live tmux or Herdr server and, on Linux, no way to become root.
+  `cargo run` is not affected. The file comes from `test-start/` of
+  cgraf78/actions by `consumer-ci/sync.sh`; never edit the copy. A variable that
+  the tests need belongs into `tests/lib/clean-env.conf`.
 - Tests use a temporary HOME, fake tools first on `PATH`, and `GRAFHOME_CA_*`
   path overrides. Use `--config-root examples/site-config` for manual runs.
 - Never run against real CA state or as root.

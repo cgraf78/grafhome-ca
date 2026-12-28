@@ -29,7 +29,7 @@ fn rendered_config_can_start_throwaway_step_ca() {
     std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o600)).unwrap();
     let steppath = temp.path().join("step");
 
-    run(Command::new("step")
+    run(program("step")
         .env("STEPPATH", &steppath)
         .arg("ca")
         .arg("init")
@@ -88,7 +88,7 @@ fn rendered_config_can_start_throwaway_step_ca() {
         serde_json::from_slice(&std::fs::read(steppath.join("config/ca.json")).unwrap()).unwrap();
     let legacy = temp.path().join("legacy-user-enrollment");
     std::fs::create_dir(&legacy).unwrap();
-    run(Command::new("step")
+    run(program("step")
         .arg("crypto")
         .arg("jwk")
         .arg("create")
@@ -116,11 +116,11 @@ fn rendered_config_can_start_throwaway_step_ca() {
     .unwrap();
 
     let integration_config = prepare_integration_config(temp.path(), &password);
-    run(Command::new(env!("CARGO_BIN_EXE_grafhome-ca"))
+    run(program(env!("CARGO_BIN_EXE_grafhome-ca"))
         .args(["migrate", "enrollment-provisioner-keys", "--config-root"])
         .arg(&integration_config)
         .env("PATH", temp.path().join("bin")));
-    run(Command::new(env!("CARGO_BIN_EXE_grafhome-ca"))
+    run(program(env!("CARGO_BIN_EXE_grafhome-ca"))
         .args(["migrate", "enrollment-provisioner-keys", "--config-root"])
         .arg(&integration_config)
         .env("PATH", temp.path().join("bin")));
@@ -146,7 +146,7 @@ fn rendered_config_can_start_throwaway_step_ca() {
     std::fs::write(&user_enrollment_password, "wrong-password\n").unwrap();
     let rejected_materialized = temp.path().join("rejected-materialized-ca.json");
     run_fails(
-        Command::new(env!("CARGO_BIN_EXE_grafhome-ca"))
+        program(env!("CARGO_BIN_EXE_grafhome-ca"))
             .arg("materialize")
             .arg("--config-root")
             .arg(&integration_config)
@@ -162,18 +162,18 @@ fn rendered_config_can_start_throwaway_step_ca() {
     );
     assert!(!rejected_materialized.exists());
     run_fails(
-        Command::new(env!("CARGO_BIN_EXE_grafhome-ca"))
+        program(env!("CARGO_BIN_EXE_grafhome-ca"))
             .args(["migrate", "enrollment-provisioner-keys", "--config-root"])
             .arg(&integration_config)
             .env("PATH", temp.path().join("bin")),
     );
     std::fs::write(&user_enrollment_password, valid_user_password).unwrap();
-    run(Command::new(env!("CARGO_BIN_EXE_grafhome-ca"))
+    run(program(env!("CARGO_BIN_EXE_grafhome-ca"))
         .args(["migrate", "enrollment-provisioner-keys", "--config-root"])
         .arg(&integration_config)
         .env("PATH", temp.path().join("bin")));
     for name in ["preserved-user", "preserved-host"] {
-        run(Command::new("step")
+        run(program("step")
             .arg("crypto")
             .arg("jwk")
             .arg("create")
@@ -227,7 +227,7 @@ fn rendered_config_can_start_throwaway_step_ca() {
     )
     .unwrap();
     let materialized_path = temp.path().join("materialized-ca.json");
-    run(Command::new(env!("CARGO_BIN_EXE_grafhome-ca"))
+    run(program(env!("CARGO_BIN_EXE_grafhome-ca"))
         .arg("materialize")
         .arg("--config-root")
         .arg(&integration_config)
@@ -383,7 +383,7 @@ fn assert_preserved_renewal_provisioners_sign(
             .arg("")
             .arg("-f")
             .arg(&key));
-        let mut token_command = Command::new("step");
+        let mut token_command = program("step");
         token_command
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
@@ -412,7 +412,7 @@ fn assert_preserved_renewal_provisioners_sign(
             .arg(temp.join("step/certs/root_ca.crt"));
         let signing_token = token(&mut token_command);
 
-        let mut sign_command = Command::new("step");
+        let mut sign_command = program("step");
         sign_command
             .env("STEPPATH", temp.join(format!("{key_name}-step")))
             .arg("ssh")
@@ -552,7 +552,7 @@ fn assert_migrated_jwk_matches_public(jwk_dir: &std::path::Path, name: &str) {
     }
     let directory = tempdir().unwrap();
     let plaintext = directory.path().join("plaintext.jwk");
-    run(Command::new("step")
+    run(program("step")
         .arg("crypto")
         .arg("key")
         .arg("format")
@@ -606,7 +606,7 @@ fn assert_effectively_infinite_user_enrollment(
         .arg("-f")
         .arg(&key));
     let enrollment_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
             .arg("token")
@@ -634,7 +634,7 @@ fn assert_effectively_infinite_user_enrollment(
             .arg("--root")
             .arg(temp.join("step/certs/root_ca.crt")),
     );
-    run(Command::new("step")
+    run(program("step")
         .env("STEPPATH", temp.join("effectively-infinite-step"))
         .arg("ssh")
         .arg("certificate")
@@ -653,7 +653,7 @@ fn assert_effectively_infinite_user_enrollment(
         .arg("-L")
         .arg("-f")
         .arg(key.with_file_name("effectively-infinite-user-cert.pub")));
-    let output = Command::new("step")
+    let output = program("step")
         .arg("ssh")
         .arg("inspect")
         .arg(key.with_file_name("effectively-infinite-user-cert.pub"))
@@ -683,8 +683,19 @@ fn assert_effectively_infinite_user_enrollment(
     );
 }
 
+/// Prepares a program that is `step`, or runs it.
+///
+/// `step` looks into its home before anything else, also for `step version`, and
+/// fails when that cannot exist, as the home that `tests/lib/clean-env.sh` leaves.
+/// This one belongs to the build. All lasting files go below `STEPPATH`.
+fn program(name: &str) -> Command {
+    let mut command = Command::new(name);
+    command.env("HOME", env!("CARGO_TARGET_TMPDIR"));
+    command
+}
+
 fn assert_command_available(command: &str) {
-    let status = Command::new(command)
+    let status = program(command)
         .arg("version")
         .status()
         .unwrap_or_else(|err| {
@@ -694,7 +705,7 @@ fn assert_command_available(command: &str) {
 }
 
 fn start_step_ca(config: &std::path::Path, password: &std::path::Path) -> StepCaChild {
-    let child = Command::new("step-ca")
+    let child = program("step-ca")
         .arg(config)
         .arg("--password-file")
         .arg(password)
@@ -772,7 +783,7 @@ fn wait_for_health(child: &mut Child, address: &str, steppath: &std::path::Path)
         if let Some(status) = child.try_wait().unwrap() {
             panic!("step-ca exited before health check succeeded: {status}");
         }
-        let status = Command::new("step")
+        let status = program("step")
             .arg("ca")
             .arg("health")
             .arg("--ca-url")
@@ -806,7 +817,7 @@ fn assert_long_user_enrollment_rejected(
         .arg("-f")
         .arg(&key));
     let enrollment_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
             .arg("token")
@@ -834,7 +845,7 @@ fn assert_long_user_enrollment_rejected(
             .arg("--root")
             .arg(temp.join("step/certs/root_ca.crt")),
     );
-    let output = Command::new("step")
+    let output = program("step")
         .env("STEPPATH", temp.join("stale-client-step"))
         .arg("ssh")
         .arg("certificate")
@@ -877,7 +888,7 @@ fn assert_enrollment_authority_policy(
         .arg("-f")
         .arg(&key));
     let disallowed_user_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
             .arg("token")
@@ -906,7 +917,7 @@ fn assert_enrollment_authority_policy(
             .arg(temp.join("step/certs/root_ca.crt")),
     );
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("disallowed-user-step"))
             .arg("ssh")
             .arg("certificate")
@@ -932,7 +943,7 @@ fn assert_enrollment_authority_policy(
         .arg("-f")
         .arg(&key));
     let disallowed_host_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
             .arg("token")
@@ -962,7 +973,7 @@ fn assert_enrollment_authority_policy(
             .arg(temp.join("step/certs/root_ca.crt")),
     );
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("disallowed-host-step"))
             .arg("ssh")
             .arg("certificate")
@@ -1011,7 +1022,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     assert!(known_hosts.contains("ca-origin.example.test"));
 
     let client_steppath = temp.join("client-step");
-    run(Command::new("step")
+    run(program("step")
         .env("STEPPATH", &client_steppath)
         .arg("ca")
         .arg("bootstrap")
@@ -1024,7 +1035,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     let host_public_key = host_key.with_extension("pub");
     let host_cert = host_key.with_file_name("ssh_host_ed25519_key-cert.pub");
     let host_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
             .arg("token")
@@ -1055,7 +1066,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg("--root")
             .arg(temp.join("step/certs/root_ca.crt")),
     );
-    run(Command::new("step")
+    run(program("step")
         .env("STEPPATH", &client_steppath)
         .arg("ssh")
         .arg("certificate")
@@ -1073,7 +1084,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     assert!(host_cert.exists());
 
     let host_refresh_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ca")
             .arg("token")
@@ -1099,7 +1110,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg("--root")
             .arg(temp.join("step/certs/root_ca.crt")),
     );
-    run(Command::new("step")
+    run(program("step")
         .env("STEPPATH", &client_steppath)
         .arg("ssh")
         .arg("certificate")
@@ -1124,7 +1135,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
         .arg("-f")
         .arg(&alternate_host_key));
     let mismatched_host_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
             .arg("token")
@@ -1154,7 +1165,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg(temp.join("step/certs/root_ca.crt")),
     );
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ssh")
             .arg("certificate")
@@ -1171,7 +1182,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg("--force"),
     );
     let mismatched_host_refresh_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ca")
             .arg("token")
@@ -1196,7 +1207,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg(temp.join("step/certs/root_ca.crt")),
     );
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ssh")
             .arg("certificate")
@@ -1217,7 +1228,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     let user_public_key = user_key.with_extension("pub");
     let user_cert = user_key.with_file_name("id_ed25519-cert.pub");
     let user_enrollment_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
             .arg("token")
@@ -1245,7 +1256,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg("--root")
             .arg(temp.join("step/certs/root_ca.crt")),
     );
-    run(Command::new("step")
+    run(program("step")
         .env("STEPPATH", &client_steppath)
         .arg("ssh")
         .arg("certificate")
@@ -1271,7 +1282,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
         .arg("-f")
         .arg(&alternate_user_key));
     let mismatched_user_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", temp.join("step"))
             .arg("ca")
             .arg("token")
@@ -1300,7 +1311,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg(temp.join("step/certs/root_ca.crt")),
     );
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ssh")
             .arg("certificate")
@@ -1318,7 +1329,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     );
 
     let mismatched_user_refresh_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ca")
             .arg("token")
@@ -1342,7 +1353,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg(temp.join("step/certs/root_ca.crt")),
     );
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ssh")
             .arg("certificate")
@@ -1360,7 +1371,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     );
 
     let excessive_refresh_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ca")
             .arg("token")
@@ -1384,7 +1395,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg(temp.join("step/certs/root_ca.crt")),
     );
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ssh")
             .arg("certificate")
@@ -1402,7 +1413,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     );
 
     let user_refresh_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ca")
             .arg("token")
@@ -1425,7 +1436,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg("--root")
             .arg(temp.join("step/certs/root_ca.crt")),
     );
-    run(Command::new("step")
+    run(program("step")
         .env("STEPPATH", &client_steppath)
         .arg("ssh")
         .arg("certificate")
@@ -1443,7 +1454,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     assert!(user_cert.exists());
 
     let x509_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ca")
             .arg("token")
@@ -1460,7 +1471,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
             .arg(temp.join("step/certs/root_ca.crt")),
     );
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ca")
             .arg("certificate")
@@ -1477,7 +1488,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
     );
 
     let user_host_token = token(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ca")
             .arg("token")
@@ -1511,7 +1522,7 @@ fn exercise_public_export_and_host_certificate_lifecycle(context: CertificateLif
         .arg(&user_owned_host_key));
     let user_owned_host_cert = temp.join("user-owned-host-cert.pub");
     run_fails(
-        Command::new("step")
+        program("step")
             .env("STEPPATH", &client_steppath)
             .arg("ssh")
             .arg("certificate")
@@ -1538,7 +1549,7 @@ fn add_test_user_client_provisioner(
 ) -> std::path::PathBuf {
     let public_jwk = temp.join("alice-ca-host.pub.json");
     let private_jwk = temp.join("alice-ca-host.priv.json");
-    run(Command::new("step")
+    run(program("step")
         .arg("crypto")
         .arg("jwk")
         .arg("create")
@@ -1608,7 +1619,7 @@ fn add_test_host_provisioner(
 ) -> std::path::PathBuf {
     let public_jwk = temp.join("laptop-a-renewal.pub.json");
     let private_jwk = temp.join("laptop-a-renewal.priv.json");
-    run(Command::new("step")
+    run(program("step")
         .arg("crypto")
         .arg("jwk")
         .arg("create")
@@ -1742,7 +1753,7 @@ fn x509_ca_for(role: grafhome_ca::policy::X509Role, names: &[&str]) -> Option<X5
     let password = temp.path().join("password");
     std::fs::write(&password, ["test", "only", "passphrase"].join("-")).unwrap();
     let steppath = temp.path().join("step");
-    run(Command::new("step")
+    run(program("step")
         .env("STEPPATH", &steppath)
         .args(["ca", "init", "--ssh", "--deployment-type", "standalone"])
         .args(["--name", "grafhome-ca-test", "--dns", "127.0.0.1"])
@@ -1752,7 +1763,7 @@ fn x509_ca_for(role: grafhome_ca::policy::X509Role, names: &[&str]) -> Option<X5
         .arg(&password)
         .arg("--provisioner-password-file")
         .arg(&password));
-    run(Command::new("step")
+    run(program("step")
         .args(["crypto", "keypair"])
         .arg(temp.path().join("enrolled.pub"))
         .arg(temp.path().join("enrolled.key"))
@@ -1764,7 +1775,7 @@ fn x509_ca_for(role: grafhome_ca::policy::X509Role, names: &[&str]) -> Option<X5
             "--no-password",
             "--insecure",
         ]));
-    run(Command::new("step")
+    run(program("step")
         .args(["crypto", "jwk", "create"])
         .arg(temp.path().join("renewal.pub.json"))
         .arg(temp.path().join("renewal.priv.json"))
@@ -1825,7 +1836,7 @@ impl X509Ca {
     }
 
     fn token(&self, subject: &str) -> String {
-        let mut command = Command::new("step");
+        let mut command = program("step");
         command
             .args(["ca", "token", subject, "--san", subject])
             .arg("--issuer")
@@ -1849,7 +1860,7 @@ impl X509Ca {
         let template = self.path("csr.tpl");
         std::fs::write(&template, fields.to_string()).unwrap();
         let csr = self.path("request.csr");
-        run(Command::new("step")
+        run(program("step")
             .args(["certificate", "create", subject])
             .arg(&csr)
             .arg("--csr")
@@ -1862,7 +1873,7 @@ impl X509Ca {
     }
 
     fn sign_command(&self, csr: &std::path::Path, subject: &str) -> Command {
-        let mut command = Command::new("step");
+        let mut command = program("step");
         command
             .args(["ca", "sign"])
             .arg(csr)
@@ -1878,7 +1889,7 @@ impl X509Ca {
     fn issue(&self, csr: &std::path::Path, subject: &str) -> serde_json::Value {
         run(&mut self.sign_command(csr, subject));
         serde_json::from_str(&stdout(
-            Command::new("step")
+            program("step")
                 .args(["certificate", "inspect", "--format", "json"])
                 .arg(self.path("issued.crt")),
         ))
@@ -1952,7 +1963,7 @@ fn jwk_refuses_unenrolled_public_key() {
         ("EC", "P-384", mismatch),
         ("OKP", "Ed25519", "Internal Server Error"),
     ] {
-        run(Command::new("step")
+        run(program("step")
             .args(["crypto", "keypair"])
             .arg(ca.path("other.pub"))
             .arg(ca.path("other.key"))
@@ -1994,7 +2005,7 @@ fn x509_provisioner_refuses_ssh_sign() {
     let Some(ca) = x509_ca(grafhome_ca::policy::X509Role::Client) else {
         return;
     };
-    let mut command = Command::new("step");
+    let mut command = program("step");
     command
         .args(["ca", "token", "alice", "--ssh", "--principal", "alice"])
         .args(["--not-after", "5m", "--cert-not-after", "1h"])
@@ -2010,7 +2021,7 @@ fn x509_provisioner_refuses_ssh_sign() {
         .args(["-t", "ed25519", "-N", "", "-f"])
         .arg(&ssh_key));
 
-    let mut sign = Command::new("step");
+    let mut sign = program("step");
     sign.args(["ssh", "certificate", "alice"])
         .arg(ssh_key.with_extension("pub"))
         .args([
@@ -2035,7 +2046,7 @@ fn renew_endpoint_refused() {
     ca.issue(&csr, X509_NAME);
     let issued = std::fs::read(ca.path("issued.crt")).unwrap();
 
-    let mut renew = Command::new("step");
+    let mut renew = program("step");
     renew.args(["ca", "renew", "--force", "--out"]);
     renew.arg(ca.path("renewed.crt"));
     ca.with_ca(&mut renew);
@@ -2044,7 +2055,7 @@ fn renew_endpoint_refused() {
         .arg(ca.path("enrolled.key"));
     run_refused(&mut renew);
 
-    let mut rekey = Command::new("step");
+    let mut rekey = program("step");
     rekey.args(["ca", "rekey", "--force", "--out-cert"]);
     rekey.arg(ca.path("rekeyed.crt")).arg("--out-key");
     rekey.arg(ca.path("rekeyed.key"));
@@ -2142,7 +2153,7 @@ impl X509Host<'_> {
             std::iter::once(self.bin.clone()).chain(std::env::split_paths(&path)),
         )
         .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_grafhome-ca"));
+        let mut command = program(env!("CARGO_BIN_EXE_grafhome-ca"));
         command
             .args(["x509", verb, "nfs-client", "--host", "edge-host"])
             .args(flags)
@@ -2160,7 +2171,7 @@ impl X509Host<'_> {
     /// The leaf as `step certificate inspect` describes it.
     fn leaf(&self) -> serde_json::Value {
         serde_json::from_str(&stdout(
-            Command::new("step")
+            program("step")
                 .args(["certificate", "inspect", "--format", "json"])
                 .arg(&self.certificate),
         ))
@@ -2171,7 +2182,7 @@ impl X509Host<'_> {
     /// with the validity given. `step-ca` will not issue one that has expired, and
     /// the renewal is what is under test here, not how this one was made.
     fn seed_certificate(&self, not_before: &str, not_after: &str) {
-        run(Command::new("step")
+        run(program("step")
             .args(["certificate", "create", X509_NAME])
             .arg(&self.certificate)
             .args(["--profile", "leaf", "--san", X509_NAME])
@@ -2199,7 +2210,7 @@ impl X509Host<'_> {
             1,
             "the truststore must hold only the root"
         );
-        run(Command::new("step")
+        run(program("step")
             .args(["certificate", "verify"])
             .arg(&self.certificate)
             .arg("--roots")
@@ -2245,7 +2256,7 @@ fn x509_renew_publishes_leaf_plus_intermediate() {
     let leaf_only = ca.path("leaf-only.pem");
     std::fs::write(&leaf_only, leaf).unwrap();
     run_fails(
-        Command::new("step")
+        program("step")
             .args(["certificate", "verify"])
             .arg(&leaf_only)
             .arg("--roots")
@@ -2300,7 +2311,7 @@ fn x509_renew_recovers_an_expired_certificate() {
     let host = x509_host(&ca, &[X509_NAME]);
     host.seed_certificate("-2h", "-1h");
     run_fails(
-        Command::new("step")
+        program("step")
             .args(["certificate", "verify"])
             .arg(&host.certificate)
             .arg("--roots")
@@ -2336,7 +2347,7 @@ fn x509_status_reports_real_certificates() {
     assert!(stdout(&mut host.command("status", &[])).contains("valid until"));
 
     // A certificate for some other key cannot complete a handshake.
-    run(Command::new("step")
+    run(program("step")
         .args(["crypto", "keypair"])
         .arg(ca.path("other.pub"))
         .arg(ca.path("other.key"))

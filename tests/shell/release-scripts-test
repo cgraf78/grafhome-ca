@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+# shellcheck source=../lib/clean-env.sh
+. "$(dirname "$0")/../lib/clean-env.sh" || exit 1
+
 set -euo pipefail
 
 # grafhome-ca-specific release coverage.
@@ -12,7 +16,7 @@ set -euo pipefail
 # payload grafhome-ca ships, that no secret-bearing tree is shipped by accident,
 # and that the smoke hook works.
 
-repo_root=$(git rev-parse --show-toplevel)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)
 
 fail() {
   printf 'release-scripts-test: %s\n' "$*" >&2
