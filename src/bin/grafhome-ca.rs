@@ -941,20 +941,20 @@ fn run() -> grafhome_ca::Result<()> {
             // that reads the file per connection still needs a valid one.
             let pending_reload = complete_pending_reload(&model, quiet);
             let renewed = (|| {
+                // Ask the CA only for a certificate that is due, so an outage
+                // does not fail the runs that have nothing to do.
+                let due = host_certificate_needs_renewal(&model);
+                if matches!(due, Ok(false)) {
+                    return Ok(false);
+                }
                 if if_reachable && !ca_api_reachable(&model)? {
                     return Ok(false);
                 }
                 if if_enrolled && !status(&model, None, Some(&host), true, false)? {
                     return Ok(false);
                 }
-                let step_bin = root_step_bin(&model)?;
-                if !ssh_certificate_needs_renewal(
-                    &step_bin,
-                    host_program(&model, HOST_SSH_KEYGEN_BIN, "ssh-keygen"),
-                    &host_cert_path(&model),
-                )? {
-                    return Ok(false);
-                }
+                // Reported last: a host that is away or no longer enrolled is quiet.
+                due?;
                 renew_host(&model, &host, quiet).map(|()| true)
             })();
             match (renewed, pending_reload) {
@@ -1239,15 +1239,18 @@ fn run() -> grafhome_ca::Result<()> {
             let Some(_lock) = try_renewal_lock(&user_renewal_lock_path(&model)?)? else {
                 return renewal_already_running("user", if_enrolled || if_reachable || quiet);
             };
+            // The same order as for a host certificate, for the same reasons.
+            let due = user_certificate_needs_renewal(&model, &user, &host);
+            if matches!(due, Ok(false)) {
+                return Ok(());
+            }
             if if_reachable && !ca_api_reachable(&model)? {
                 return Ok(());
             }
             if if_enrolled && !status(&model, Some(&user), Some(&host), true, false)? {
                 return Ok(());
             }
-            if !user_certificate_needs_renewal(&model, &user, &host)? {
-                return Ok(());
-            }
+            due?;
             let password = match password_file.as_deref() {
                 Some(file) => read_password_or_file(Some(file), &mut stdin, "renewal password")?,
                 None => match stored_password {
@@ -6970,6 +6973,14 @@ fn certificate_target(path: &Path) -> PathBuf {
             _ => path.to_path_buf(),
         }
     })
+}
+
+fn host_certificate_needs_renewal(model: &SiteModel) -> grafhome_ca::Result<bool> {
+    ssh_certificate_needs_renewal(
+        &root_step_bin(model)?,
+        host_program(model, HOST_SSH_KEYGEN_BIN, "ssh-keygen"),
+        &host_cert_path(model),
+    )
 }
 
 fn user_certificate_needs_renewal(
