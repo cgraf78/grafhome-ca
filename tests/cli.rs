@@ -552,6 +552,8 @@ case "$1 $2" in
     # Not chmod: a fake one comes first on PATH.
     (umask 0; printf 'cert token=%s\n' "$token" > "$cert")
     printf 'signed %s\n' "$cert"
+    # A folder in the way stops the later rename, for root as well.
+    if [ -n "${FAKE_BLOCK_PUBLISH:-}" ]; then mkdir "$FAKE_BLOCK_PUBLISH"; fi
     ;;
   "ssh config")
     # A shell pattern, not grep: Termux tests run with PATH limited to a
@@ -5912,20 +5914,12 @@ fn renew_host_reports_both_a_failed_reload_and_a_failed_renewal() {
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn renew_host_expects_no_reload_when_nothing_was_published() {
-    let (dir, fixture, _) = host_renewal_fixture();
-    // A folder of its own, so that only the certificate cannot be written.
-    let keys = dir.path().join("keys");
-    fs::create_dir(&keys).unwrap();
-    fs::write(keys.join("host.pub"), format!("{VALID_SSH_KEY}\n")).unwrap();
-    let deployment = fixture.config_root.join("config/deployment.env");
-    let text = fs::read_to_string(&deployment).unwrap().replace(
-        &format!("GRAFHOME_CA_HOST_KEY_PATH={}", fixture.host_key.display()),
-        &format!("GRAFHOME_CA_HOST_KEY_PATH={}", keys.join("host").display()),
-    );
-    fs::write(&deployment, text).unwrap();
-    fs::set_permissions(&keys, fs::Permissions::from_mode(0o500)).unwrap();
-    renew_host_command(&fixture).assert().failure();
-    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_dir, fixture, certificate) = host_renewal_fixture();
+    renew_host_command(&fixture)
+        .env("FAKE_BLOCK_PUBLISH", &certificate)
+        .assert()
+        .failure();
+    fs::remove_dir(&certificate).unwrap();
     take_log(&fixture);
 
     renew_host_command(&fixture)
