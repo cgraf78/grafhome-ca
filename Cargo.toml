@@ -27,7 +27,7 @@ fs2 = "0.4.3"
 # published entry-point schemas under schemas/policy/ do carry cross-file
 # refs, but they exist for external consumers and are never compiled here.
 jsonschema = { version = "0.67.0", default-features = false }
-rpassword = "7.4.0"
+rpassword = "8.0.0"
 rustix = { version = "1.1.2", features = ["fs", "process", "system", "termios"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
