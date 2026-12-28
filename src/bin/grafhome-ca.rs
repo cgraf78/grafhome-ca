@@ -5477,7 +5477,7 @@ fn renew_host(model: &SiteModel, host_name: &str, quiet: bool) -> grafhome_ca::R
             message: "host renewal credential is missing; run ssh enroll host".to_owned(),
         });
     }
-    let certificate = host_cert_path(model);
+    let certificate = certificate_target(&host_cert_path(model));
     require_replaceable_file(&certificate, "host certificate")?;
     let step_bin = root_step_bin(model)?;
     let mut token_command = process(&step_bin);
@@ -5553,6 +5553,9 @@ fn renew_host(model: &SiteModel, host_name: &str, quiet: bool) -> grafhome_ca::R
             forget_pending_reload(model)?;
         }
         return Err(error);
+    }
+    if !quiet {
+        outln!("Host certificate: {}", host_cert_path(model).display());
     }
     load_published_host_certificate(model, quiet)
 }
@@ -6840,15 +6843,21 @@ fn renew_user(
         Some(host) => required_user_client(model, &user.user, host)?,
         None => select_single_user_client(model, &user.user)?,
     };
+    let certificate = user_cert_path()?;
     renew_user_certificate(
         model,
         user,
         client,
         password,
         &user_public_key_path()?,
-        &user_cert_path()?,
+        &certificate,
         quiet,
-    )
+    )?;
+    // The tools print the temporary file, so name the one that counts.
+    if !quiet {
+        outln!("User certificate: {}", certificate.display());
+    }
+    Ok(())
 }
 
 fn verify_user_renewal(

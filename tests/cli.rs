@@ -6024,40 +6024,45 @@ fn renewal_check_error_does_not_replace_a_readable_certificate() {
 
 #[cfg(unix)]
 #[test]
-fn renew_user_writes_through_a_symlinked_certificate() {
-    let (dir, fixture, home) = user_renewal_fixture();
-    let target = dir.path().join("elsewhere-cert.pub");
-    let link = home.join(".ssh/id_ed25519-cert.pub");
-    std::os::unix::fs::symlink("../../elsewhere-cert.pub", &link).unwrap();
-    // First the link names no file yet, then an existing one.
-    for _ in 0..2 {
-        renew_user_command(&fixture, &home).assert().success();
-        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
-        assert!(
-            fs::read_to_string(&target)
-                .unwrap()
-                .starts_with("cert token=")
-        );
-        fs::write(&target, "old\n").unwrap();
+fn renewal_writes_through_a_symlinked_certificate() {
+    let (_dir, host, host_certificate) = host_renewal_fixture();
+    let (_home_dir, user, home) = user_renewal_fixture();
+    for (renew, link) in [
+        (
+            &(|| renew_host_command(&host)) as &dyn Fn() -> Command,
+            host_certificate,
+        ),
+        (
+            &|| renew_user_command(&user, &home),
+            home.join(".ssh/id_ed25519-cert.pub"),
+        ),
+    ] {
+        let target = link.with_file_name("elsewhere-cert.pub");
+        std::os::unix::fs::symlink("elsewhere-cert.pub", &link).unwrap();
+        // First the link names no file yet, then an existing one.
+        for _ in 0..2 {
+            renew().assert().success();
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(
+                fs::read_to_string(&target)
+                    .unwrap()
+                    .starts_with("cert token=")
+            );
+            fs::write(&target, "old\n").unwrap();
+        }
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn renew_host_refuses_a_certificate_path_that_is_no_file() {
-    let (dir, fixture, certificate) = host_renewal_fixture();
-    let refused = || {
-        renew_host_command(&fixture)
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains("must be a regular file"));
-        assert!(!take_log(&fixture).contains("ca token"));
-    };
+    let (_dir, fixture, certificate) = host_renewal_fixture();
     fs::create_dir(&certificate).unwrap();
-    refused();
-    fs::remove_dir(&certificate).unwrap();
-    std::os::unix::fs::symlink(dir.path().join("elsewhere"), &certificate).unwrap();
-    refused();
+    renew_host_command(&fixture)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must be a regular file"));
+    assert!(!take_log(&fixture).contains("ca token"));
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -8049,7 +8054,11 @@ fn renew_user_reads_password_from_stdin_and_refreshes_cert() {
         .assert()
         .success()
         .stdout(predicate::str::contains("signed"))
-        .stdout(predicate::str::contains("inspect"));
+        .stdout(predicate::str::contains("inspect"))
+        .stdout(predicate::str::contains(format!(
+            "User certificate: {}",
+            home.join(".ssh/id_ed25519-cert.pub").display()
+        )));
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("--issuer grafhome-user-616c696365-63612d686f7374"));
