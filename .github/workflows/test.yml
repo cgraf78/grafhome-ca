@@ -21,7 +21,7 @@ env:
 
 jobs:
   rust:
-    uses: cgraf78/actions/.github/workflows/rust-ci.yml@90e8fbca21705659b3b5a50709310c0e4ee476c6
+    uses: cgraf78/actions/.github/workflows/rust-ci.yml@0a99445753db1fe6edc6136397c5c00bb0137bc9
     with:
       # Full matrix on every PR: scheduled-only legs let main break
       # silently between daily runs and cannot validate their fixes.
@@ -117,7 +117,7 @@ jobs:
         test -f "$install_root/data/cgraf78/grafhome-ca/schemas/policy/revocations.schema.json"
 
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@90e8fbca21705659b3b5a50709310c0e4ee476c6
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@0a99445753db1fe6edc6136397c5c00bb0137bc9
     with:
       matrix-set: full
       profiles: base
@@ -147,7 +147,7 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This
       # gate verifies every unavoidable action literal and all vendored release
       # scripts still match that single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@90e8fbca21705659b3b5a50709310c0e4ee476c6
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@0a99445753db1fe6edc6136397c5c00bb0137bc9
 
   # These jobs exercise grafhome-ca product behavior against real OpenSSH and
   # Smallstep packages. They remain caller-owned because putting product
@@ -167,7 +167,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@90e8fbca21705659b3b5a50709310c0e4ee476c6
+        uses: cgraf78/actions/.github/actions/rust-toolchain@0a99445753db1fe6edc6136397c5c00bb0137bc9
 
       - name: Install OpenSSH server
         shell: bash
@@ -198,7 +198,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        uses: cgraf78/actions/.github/actions/rust-toolchain@90e8fbca21705659b3b5a50709310c0e4ee476c6
+        uses: cgraf78/actions/.github/actions/rust-toolchain@0a99445753db1fe6edc6136397c5c00bb0137bc9
 
       - name: Install Smallstep packages
         shell: bash
