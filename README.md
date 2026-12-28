@@ -494,19 +494,20 @@ Scheduled renewal should run
 `grafhome-ca ssh renew host --if-enrolled --if-reachable --quiet` as root on a
 system OpenSSH host or as the app owner on Termux, and
 `grafhome-ca ssh renew user --if-enrolled --if-reachable --quiet` as the enrolled
-user. Both commands infer the local identity, skip fresh certificates, and
-return successfully without output when enrollment or local renewal material
-is absent. `--if-reachable` also skips while the DNS name renewal connects to
-does not resolve or none of its addresses accepts a short TCP connection. The
-probe never uses the endpoint's policy `address`, so a client away from the
-site network follows the same name as renewal. Unexpected local socket errors
-remain visible unless another resolved address reported an outage;
-configuration, trust, and renewal errors always do. An advisory per-scope
-lock prevents overlapping renewal runs. A new certificate is signed apart and
-then renamed into place, so a failed run leaves the old one. When `sshd` cannot
-be validated or reloaded after a host renewal, every later run tries again and
-reports the failure, because a running server may still present the old
-certificate. `grafhome-ca` installs no schedule;
+user. Both commands infer the local identity, skip fresh certificates without
+contacting the CA, and return successfully without output when enrollment or
+local renewal material is absent. `--if-reachable` also skips while the DNS name
+renewal connects to does not resolve or none of its addresses accepts a short
+TCP connection. The probe never uses the endpoint's policy `address`, so a
+client away from the site network follows the same name as renewal.
+Configuration errors always remain visible. Once the certificate is due, trust
+and renewal errors do as well, and so do unexpected local socket errors unless
+another resolved address reported an outage. An advisory per-scope lock prevents
+overlapping renewal runs. A new certificate is signed apart and then renamed
+into place, so a failed run leaves the old one. When `sshd` cannot be validated
+or reloaded after a host renewal, every later run tries again and reports the
+failure, because a running server may still present the old certificate.
+`grafhome-ca` installs no schedule;
 run these hourly from cron or a systemd timer. User enrollment
 stores the password in macOS Keychain on macOS. On Linux it uses an encrypted
 systemd credential and also stores the password in Secret Service when

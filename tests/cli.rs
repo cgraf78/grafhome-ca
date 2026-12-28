@@ -513,6 +513,10 @@ case "$1 $2" in
     printf 'ok\n'
     ;;
   "ca provisioner")
+    if [ "${FAKE_STEP_FAIL:-}" = "ca-provisioner" ]; then
+      printf 'simulated bad gateway\n' >&2
+      exit 42
+    fi
     printf '%s\n' "${FAKE_PROVISIONER_LIST:-[]}"
     ;;
   "ssh needs-renewal")
@@ -5338,6 +5342,22 @@ fn approve_host_prints_one_complete_grant() {
             "\"token\":\"token-for-proxy-host\"",
         ));
 
+    // The names come from policy, never from the token a host presents.
+    let config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ca_json).unwrap()).unwrap();
+    let template = config["authority"]["provisioners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "grafhome-host-70726f78792d686f7374")
+        .and_then(|item| item["options"]["ssh"]["template"].as_str())
+        .expect("the renewal provisioner carries an SSH template");
+    assert!(
+        template.contains(r#""principals": ["proxy-host", "ca.example.test"]"#),
+        "{template}"
+    );
+    assert!(!template.contains(".Principals"), "{template}");
+
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("ca token proxy-host --ssh --host"));
     assert!(log.contains("--principal proxy-host"));
@@ -5927,6 +5947,81 @@ fn renew_host_expects_no_reload_when_nothing_was_published() {
         .assert()
         .success();
     assert!(!take_log(&fixture).contains("systemctl args=reload"));
+}
+
+/// Both scheduled renewals, each with its own fixture.
+#[cfg(unix)]
+fn for_each_scheduled_renewal(check: impl Fn(&ExecFixture, &dyn Fn() -> Command)) {
+    let scheduled = |mut command: Command| {
+        command.args(["--if-enrolled", "--if-reachable"]);
+        command
+    };
+    let (_dir, host, certificate) = host_renewal_fixture();
+    fs::write(certificate, "readable\n").unwrap();
+    check(&host, &|| scheduled(renew_host_command(&host)));
+    let (_home_dir, user, home) = user_renewal_fixture();
+    let root = home.join(".config/grafhome/step/certs/root_ca.crt");
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    fs::write(root, "root\n").unwrap();
+    fs::write(home.join(".ssh/id_ed25519-cert.pub"), "readable\n").unwrap();
+    check(&user, &|| scheduled(renew_user_command(&user, &home)));
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduled_renewal_asks_the_ca_only_when_due() {
+    // The proxy accepts connections while the CA behind it is down.
+    let proxy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    for_each_scheduled_renewal(|fixture, renew| {
+        set_ca_api_port(fixture, port);
+        renew()
+            .env("FAKE_STEP_FAIL", "ca-provisioner")
+            .env("FAKE_CERT_FRESH", "1")
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+        let log = take_log(fixture);
+        assert!(log.contains("ssh needs-renewal"), "{log}");
+        assert!(!log.contains("ca provisioner"), "{log}");
+
+        renew()
+            .env("FAKE_STEP_FAIL", "ca-provisioner")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("simulated bad gateway"));
+        assert!(!take_log(fixture).contains("ca token"));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduled_renewal_reports_a_failed_check_only_while_enrolled_and_online() {
+    let enrolled = r#"[{"name":"grafhome-host-70726f78792d686f7374"},
+        {"name":"grafhome-user-616c696365-63612d686f7374"}]"#;
+    for_each_scheduled_renewal(|fixture, renew| {
+        let failing_check = |provisioners: &str| {
+            let mut command = renew();
+            command
+                .env("FAKE_NEEDS_RENEWAL_EXIT", "255")
+                .env("FAKE_PROVISIONER_LIST", provisioners);
+            command
+        };
+        let proxy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        set_ca_api_port(fixture, proxy.local_addr().unwrap().port());
+        failing_check(enrolled)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("needs-renewal failed"));
+        failing_check("[]").assert().success().stdout("").stderr("");
+        drop(proxy);
+        failing_check(enrolled)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+    });
 }
 
 /// Names that a renewal creates and must take away again.
@@ -7977,7 +8072,8 @@ fn concurrent_approvals_preserve_both_renewal_provisioners() {
                 .unwrap()
         })
     });
-    for handle in handles {
+    // Start both before waiting for the first: `map` alone starts none.
+    for handle in handles.collect::<Vec<_>>() {
         let output = handle.join().unwrap();
         assert!(
             output.status.success(),
@@ -7989,6 +8085,18 @@ fn concurrent_approvals_preserve_both_renewal_provisioners() {
     let text = fs::read_to_string(ca_json).unwrap();
     assert!(text.contains("grafhome-user-616c696365-63612d686f7374"));
     assert!(text.contains("grafhome-user-616c696365-70726f78792d686f7374"));
+    let registry: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(enrollment_registry_path(&fixture)).unwrap())
+            .unwrap();
+    let mut active = registry["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["status"] == "active")
+        .map(|record| record["client_host"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    active.sort_unstable();
+    assert_eq!(active, ["ca-host", "proxy-host"]);
 }
 
 #[cfg(unix)]
@@ -8139,7 +8247,6 @@ fn renew_user_if_reachable_silently_skips_offline_ca() {
         .stderr("");
 
     let log = fs::read_to_string(&fixture.log).unwrap_or_default();
-    assert!(!log.contains("needs-renewal"));
     assert!(!log.contains("ca token"));
 }
 
@@ -8148,39 +8255,17 @@ fn renew_user_if_reachable_silently_skips_offline_ca() {
 fn renew_user_if_reachable_probes_ca_name_not_policy_address() {
     // Off site, the policy address is unroutable while the CA name renewal
     // uses still resolves to a live endpoint; renewal must proceed.
-    let (dir, fixture) = exec_fixture();
-    let home = dir.path().join("home");
-    fs::create_dir_all(home.join(".ssh")).unwrap();
-    fs::write(home.join(".ssh/id_ed25519-cert.pub"), "cert\n").unwrap();
+    let (_dir, fixture, home) = user_renewal_fixture();
     let ca = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     set_ca_api_port(&fixture, ca.local_addr().unwrap().port());
 
-    Command::cargo_bin("grafhome-ca")
-        .unwrap()
-        .args([
-            "ssh",
-            "renew",
-            "user",
-            "--user",
-            "alice",
-            "--host",
-            "ca-host",
-            "--if-reachable",
-            "--quiet",
-            "--config-root",
-        ])
-        .arg(&fixture.config_root)
-        .env("HOME", &home)
-        .env("PATH", prepend_path(&fixture.fake_bin))
-        .env("FAKE_LOG", &fixture.log)
-        .env("FAKE_CERT_FRESH", "1")
+    renew_user_command(&fixture, &home)
+        .arg("--if-reachable")
         .assert()
         .success()
         .stderr("");
 
-    let log = fs::read_to_string(&fixture.log).unwrap();
-    assert!(log.contains("ssh needs-renewal"));
-    assert!(!log.contains("ca token"));
+    assert!(take_log(&fixture).contains("ca token"));
 }
 
 #[cfg(unix)]
@@ -8521,7 +8606,7 @@ fn renew_user_if_enrolled_rejects_malformed_provisioner_entries() {
         );
         let log = fs::read_to_string(&fixture.log).unwrap();
         assert!(log.contains("ca provisioner list"));
-        assert!(!log.contains("ssh needs-renewal"));
+        assert!(!log.contains("ca token"));
     }
 }
 
