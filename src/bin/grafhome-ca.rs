@@ -936,17 +936,37 @@ fn run() -> grafhome_ca::Result<()> {
             let Some(_lock) = try_renewal_lock(&host_renewal_lock_path(&model))? else {
                 return renewal_already_running("host", if_enrolled || if_reachable || quiet);
             };
-            if if_reachable && !ca_api_reachable(&model)? {
-                return Ok(());
+            // An earlier run may have published a certificate that sshd has not
+            // loaded. Its error must not keep this run from renewing: a server
+            // that reads the file per connection still needs a valid one.
+            let pending_reload = complete_pending_reload(&model, quiet);
+            let renewed = (|| {
+                if if_reachable && !ca_api_reachable(&model)? {
+                    return Ok(false);
+                }
+                if if_enrolled && !status(&model, None, Some(&host), true, false)? {
+                    return Ok(false);
+                }
+                let step_bin = root_step_bin(&model)?;
+                if !ssh_certificate_needs_renewal(
+                    &step_bin,
+                    host_program(&model, HOST_SSH_KEYGEN_BIN, "ssh-keygen"),
+                    &host_cert_path(&model),
+                )? {
+                    return Ok(false);
+                }
+                renew_host(&model, &host, quiet).map(|()| true)
+            })();
+            match (renewed, pending_reload) {
+                // A successful renewal includes the reload that was pending.
+                (Ok(true), _) => Ok(()),
+                (Ok(false), pending_reload) => pending_reload,
+                (Err(error), Ok(())) => Err(error),
+                (Err(error), Err(pending_reload)) => {
+                    eprintln!("grafhome-ca: {pending_reload}");
+                    Err(error)
+                }
             }
-            if if_enrolled && !status(&model, None, Some(&host), true, false)? {
-                return Ok(());
-            }
-            let step_bin = root_step_bin(&model)?;
-            if !ssh_certificate_needs_renewal(&step_bin, &host_cert_path(&model))? {
-                return Ok(());
-            }
-            renew_host(&model, &host, quiet)
         }
         Command::Enroll {
             command:
@@ -5457,6 +5477,8 @@ fn renew_host(model: &SiteModel, host_name: &str, quiet: bool) -> grafhome_ca::R
             message: "host renewal credential is missing; run ssh enroll host".to_owned(),
         });
     }
+    let certificate = certificate_target(&host_cert_path(model));
+    require_replaceable_file(&certificate, "host certificate")?;
     let step_bin = root_step_bin(model)?;
     let mut token_command = process(&step_bin);
     token_command
@@ -5493,43 +5515,173 @@ fn renew_host(model: &SiteModel, host_name: &str, quiet: bool) -> grafhome_ca::R
         field: "step ca token".to_owned(),
         message: format!("token output was not UTF-8: {error}"),
     })?;
-    run_status_quiet(
-        process(&step_bin)
-            .env(
-                "STEPPATH",
-                &model.deployment.values["GRAFHOME_CA_SERVER_STEPPATH"],
-            )
-            .arg("ssh")
-            .arg("certificate")
-            .arg(&host.host)
-            .arg(host_public_key_path(model))
-            .arg("--host")
-            .arg("--sign")
-            .arg("--token")
-            .arg(token.trim())
-            .arg("--ca-url")
-            .arg(ca_api.url())
-            .arg("--root")
-            .arg(server_root_cert_path(model))
-            .arg("--force"),
-        &[token.trim()],
+    let signed = sign_ssh_certificate(
+        &material_dir,
+        &host_public_key_path(model),
+        host_program(model, HOST_SSH_KEYGEN_BIN, "ssh-keygen"),
         quiet,
+        |public_key| {
+            run_status_quiet(
+                process(&step_bin)
+                    .env(
+                        "STEPPATH",
+                        &model.deployment.values["GRAFHOME_CA_SERVER_STEPPATH"],
+                    )
+                    .arg("ssh")
+                    .arg("certificate")
+                    .arg(&host.host)
+                    .arg(public_key)
+                    .arg("--host")
+                    .arg("--sign")
+                    .arg("--token")
+                    .arg(token.trim())
+                    .arg("--ca-url")
+                    .arg(ca_api.url())
+                    .arg("--root")
+                    .arg(server_root_cert_path(model))
+                    .arg("--force"),
+                &[token.trim()],
+                quiet,
+            )
+        },
     )?;
-    normalize_host_certificate_mode(model)?;
+    let already_pending = pending_reload_path(model).exists();
+    record_pending_reload(model)?;
+    if let Err(error) = write_public_file_atomic(&certificate, &signed, 0o644) {
+        // Nothing new to load, unless an earlier certificate still waits.
+        if !already_pending {
+            forget_pending_reload(model)?;
+        }
+        return Err(error);
+    }
+    if !quiet {
+        outln!("Host certificate: {}", host_cert_path(model).display());
+    }
+    load_published_host_certificate(model, quiet)
+}
+
+/// Sign a copy of `public_key` and return the checked certificate.
+///
+/// `step` truncates `<key>-cert.pub` beside the key it is given before it
+/// writes. A copy in a private folder keeps the live certificate whole when
+/// signing fails or stops, so the caller can publish the result with a rename.
+fn sign_ssh_certificate(
+    material_dir: &Path,
+    public_key: &Path,
+    ssh_keygen: &str,
+    quiet: bool,
+    sign: impl FnOnce(&Path) -> grafhome_ca::Result<()>,
+) -> grafhome_ca::Result<Vec<u8>> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".grafhome-ca-signing-");
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    let folder = builder
+        .tempdir_in(material_dir)
+        .map_err(|source| grafhome_ca::Error::io(material_dir, source))?;
+    // Keep the name: `step` and `ssh-keygen` print it.
+    let name = public_key
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let copy = folder.path().join(format!("{name}.pub"));
+    std::fs::copy(public_key, &copy)
+        .map_err(|source| grafhome_ca::Error::io(public_key, source))?;
+    sign(&copy)?;
+    let certificate = folder.path().join(format!("{name}-cert.pub"));
     run_status_quiet(
-        process(host_program(model, HOST_SSH_KEYGEN_BIN, "ssh-keygen"))
-            .arg("-L")
-            .arg("-f")
-            .arg(host_cert_path(model)),
+        process(ssh_keygen).arg("-L").arg("-f").arg(&certificate),
         &[],
         quiet,
     )?;
-    run_status_quiet(
+    std::fs::read(&certificate).map_err(|source| grafhome_ca::Error::io(&certificate, source))
+}
+
+/// Refuse a path that a rename would replace with something of another kind.
+///
+/// A missing file is fine: renewal also creates a certificate that is gone.
+fn require_replaceable_file(path: &Path, field: &str) -> grafhome_ca::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => Err(grafhome_ca::Error::Validation {
+            field: field.to_owned(),
+            message: format!("output must be a regular file: {}", path.display()),
+        }),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(grafhome_ca::Error::io(path, source)),
+    }
+}
+
+/// Marks a published host certificate that sshd has not loaded yet.
+///
+/// Current OpenSSH reads the host certificate once, at start or reload. Without
+/// this marker a failed reload would go unnoticed: the next run sees a fresh
+/// file, while the server presents the old certificate until it expires.
+fn pending_reload_path(model: &SiteModel) -> PathBuf {
+    PathBuf::from(&model.deployment.values["GRAFHOME_CA_SERVER_STEPPATH"])
+        .join(".grafhome-ca-reload-pending")
+}
+
+fn record_pending_reload(model: &SiteModel) -> grafhome_ca::Result<()> {
+    // launchd starts a new sshd for each connection, which reads the file.
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    write_secret_file(&pending_reload_path(model), b"")
+}
+
+fn forget_pending_reload(model: &SiteModel) -> grafhome_ca::Result<()> {
+    remove_file_if_present(&pending_reload_path(model))
+}
+
+fn complete_pending_reload(model: &SiteModel, quiet: bool) -> grafhome_ca::Result<()> {
+    if pending_reload_path(model).exists() {
+        load_published_host_certificate(model, quiet)
+    } else {
+        Ok(())
+    }
+}
+
+/// Validate the sshd configuration and reload it with the new certificate.
+///
+/// The marker stays after a failure, so the next run tries again. It goes when
+/// no server runs that could still present the old certificate; otherwise a
+/// server that is off on purpose would report an error on every run.
+fn load_published_host_certificate(model: &SiteModel, quiet: bool) -> grafhome_ca::Result<()> {
+    let loaded = run_status_quiet(
         process(host_program(model, HOST_SSHD_BIN, "sshd")).arg("-t"),
         &[],
         quiet,
-    )?;
-    reload_ssh(model)
+    )
+    .and_then(|()| reload_ssh(model));
+    if loaded.is_ok() || !ssh_server_active(model) {
+        let forgotten = forget_pending_reload(model);
+        return loaded.and(forgotten);
+    }
+    loaded
+}
+
+/// Whether an SSH service runs, and `true` when that cannot be told.
+fn ssh_server_active(model: &SiteModel) -> bool {
+    if let Some(sv) = model.deployment.values.get(HOST_SSH_RELOAD_BIN) {
+        return process(sv)
+            .env("SVDIR", &model.deployment.values[HOST_SSH_SERVICE_DIR])
+            .arg("status")
+            .arg("sshd")
+            .output()
+            .map_or(true, |output| output.stdout.starts_with(b"run:"));
+    }
+    // 3 is an inactive unit and 4 an unknown one. Any other failure, such as an
+    // unreachable systemd, says nothing about the server.
+    ["sshd.service", "ssh.service"].into_iter().any(|unit| {
+        process("systemctl")
+            .arg("is-active")
+            .arg("--quiet")
+            .arg(unit)
+            .output()
+            .map_or(true, |output| !matches!(output.status.code(), Some(3 | 4)))
+    })
 }
 
 fn create_user_token(
@@ -6691,15 +6843,21 @@ fn renew_user(
         Some(host) => required_user_client(model, &user.user, host)?,
         None => select_single_user_client(model, &user.user)?,
     };
+    let certificate = user_cert_path()?;
     renew_user_certificate(
         model,
         user,
         client,
         password,
         &user_public_key_path()?,
-        &user_cert_path()?,
+        &certificate,
         quiet,
-    )
+    )?;
+    // The tools print the temporary file, so name the one that counts.
+    if !quiet {
+        outln!("User certificate: {}", certificate.display());
+    }
+    Ok(())
 }
 
 fn verify_user_renewal(
@@ -6715,16 +6873,13 @@ fn verify_user_renewal(
         .prefix(".grafhome-ca-renewal-check-")
         .tempdir_in(&material_dir)
         .map_err(|source| grafhome_ca::Error::io(&material_dir, source))?;
-    let public_key = temp.path().join("id_ed25519.pub");
-    std::fs::copy(user_public_key_path()?, &public_key)
-        .map_err(|source| grafhome_ca::Error::io(&public_key, source))?;
     let certificate = temp.path().join("id_ed25519-cert.pub");
     renew_user_certificate(
         model,
         user,
         client,
         password,
-        &public_key,
+        &user_public_key_path()?,
         &certificate,
         false,
     )
@@ -6774,30 +6929,47 @@ fn renew_user_certificate(
         field: "step ca token".to_owned(),
         message: format!("token output was not UTF-8: {error}"),
     })?;
-    run_status_quiet(
-        process(&step_bin)
-            .env("STEPPATH", user_steppath(model)?)
-            .arg("ssh")
-            .arg("certificate")
-            .arg(&user.principal)
-            .arg(public_key)
-            .arg("--sign")
-            .arg("--token")
-            .arg(token.trim())
-            .arg("--ca-url")
-            .arg(ca_api.url())
-            .arg("--root")
-            .arg(user_root_cert_path(model)?)
-            .arg("--force")
-            .arg("--no-agent"),
-        &[token.trim()],
+    let target = certificate_target(certificate);
+    require_replaceable_file(&target, "user certificate")?;
+    let signed = sign_ssh_certificate(
+        &material_dir,
+        public_key,
+        "ssh-keygen",
         quiet,
+        |public_key| {
+            run_status_quiet(
+                process(&step_bin)
+                    .env("STEPPATH", user_steppath(model)?)
+                    .arg("ssh")
+                    .arg("certificate")
+                    .arg(&user.principal)
+                    .arg(public_key)
+                    .arg("--sign")
+                    .arg("--token")
+                    .arg(token.trim())
+                    .arg("--ca-url")
+                    .arg(ca_api.url())
+                    .arg("--root")
+                    .arg(user_root_cert_path(model)?)
+                    .arg("--force")
+                    .arg("--no-agent"),
+                &[token.trim()],
+                quiet,
+            )
+        },
     )?;
-    run_status_quiet(
-        process("ssh-keygen").arg("-L").arg("-f").arg(certificate),
-        &[],
-        quiet,
-    )
+    write_public_file_atomic(&target, &signed, 0o644)
+}
+
+/// Follow a symlinked certificate, so publishing replaces the file it names.
+fn certificate_target(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        // A missing file, or a link to one: `join` keeps an absolute target.
+        match (std::fs::read_link(path), path.parent()) {
+            (Ok(target), Some(parent)) => parent.join(target),
+            _ => path.to_path_buf(),
+        }
+    })
 }
 
 fn user_certificate_needs_renewal(
@@ -6808,10 +6980,19 @@ fn user_certificate_needs_renewal(
     let user = active_user(model, user_name)?;
     required_user_client(model, &user.user, host)?;
     let step_bin = user_step_bin()?;
-    ssh_certificate_needs_renewal(&step_bin, &user_cert_path()?)
+    ssh_certificate_needs_renewal(&step_bin, "ssh-keygen", &user_cert_path()?)
 }
 
-fn ssh_certificate_needs_renewal(step_bin: &str, certificate: &Path) -> grafhome_ca::Result<bool> {
+/// Whether the certificate is due, missing, or damaged.
+///
+/// `step` answers a damaged file with the same status as any other error. Only
+/// a file that `ssh-keygen` cannot read either is due: a broken `step` must not
+/// cause a new certificate on every run.
+fn ssh_certificate_needs_renewal(
+    step_bin: &str,
+    ssh_keygen: &str,
+    certificate: &Path,
+) -> grafhome_ca::Result<bool> {
     let output = process(step_bin)
         .arg("ssh")
         .arg("needs-renewal")
@@ -6821,6 +7002,16 @@ fn ssh_certificate_needs_renewal(step_bin: &str, certificate: &Path) -> grafhome
     match output.status.code() {
         Some(0 | 2) => Ok(true),
         Some(1) => Ok(false),
+        _ if certificate.is_file()
+            && process(ssh_keygen)
+                .arg("-L")
+                .arg("-f")
+                .arg(certificate)
+                .output()
+                .is_ok_and(|output| !output.status.success()) =>
+        {
+            Ok(true)
+        }
         _ => Err(grafhome_ca::Error::Validation {
             field: "SSH certificate renewal check".to_owned(),
             message: format!(
@@ -7241,7 +7432,6 @@ fn backend_command_error(stderr: &[u8], fallback: &str, redactions: &[&str]) -> 
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
 fn remove_file_if_present(path: &Path) -> grafhome_ca::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),

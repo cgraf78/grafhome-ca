@@ -516,6 +516,10 @@ case "$1 $2" in
     printf '%s\n' "${FAKE_PROVISIONER_LIST:-[]}"
     ;;
   "ssh needs-renewal")
+    if [ -n "${FAKE_NEEDS_RENEWAL_EXIT:-}" ]; then
+      printf 'simulated needs-renewal answer\n' >&2
+      exit "$FAKE_NEEDS_RENEWAL_EXIT"
+    fi
     if [ "${FAKE_CERT_FRESH:-}" = "1" ]; then exit 1; fi
     exit 0
     ;;
@@ -532,16 +536,24 @@ case "$1 $2" in
     fi
     pub="$4"
     cert="${pub%.pub}-cert.pub"
-    if [ "${FAKE_REQUIRE_PRIOR_HOST_CERT_MODE:-}" = "1" ] && [ -e "$cert" ]; then
-      permissions=$(LC_ALL=C ls -ld "$cert" | cut -c 1-10)
+    if [ "${FAKE_STEP_TRUNCATE:-}" = "1" ]; then
+      # Like the real tool on a full disk: the file is emptied, then the write fails.
+      : > "$cert"
+      printf 'simulated write failure token=%s\n' "$token" >&2
+      exit 42
+    fi
+    if [ -e "${FAKE_CHECK_LIVE_CERT_MODE:-}" ]; then
+      permissions=$(LC_ALL=C ls -ld "$FAKE_CHECK_LIVE_CERT_MODE" | cut -c 1-10)
       if [ "$permissions" != "-rw-r--r--" ]; then
         printf 'prior host certificate mode was %s, expected -rw-r--r--\n' "$permissions" >&2
         exit 43
       fi
     fi
-    printf 'cert token=%s\n' "$token" > "$cert"
-    chmod 0666 "$cert"
+    # Not chmod: a fake one comes first on PATH.
+    (umask 0; printf 'cert token=%s\n' "$token" > "$cert")
     printf 'signed %s\n' "$cert"
+    # A folder in the way stops the later rename, for root as well.
+    if [ -n "${FAKE_BLOCK_PUBLISH:-}" ]; then mkdir "$FAKE_BLOCK_PUBLISH"; fi
     ;;
   "ssh config")
     # A shell pattern, not grep: Termux tests run with PATH limited to a
@@ -769,6 +781,10 @@ fi
         r#"#!/bin/sh
 set -eu
 printf 'sshd args=%s\n' "$*" >> "$FAKE_LOG"
+if [ "${FAKE_SSHD_FAIL:-}" = "1" ]; then
+  printf 'simulated sshd validation failure\n' >&2
+  exit 48
+fi
 if [ "${FAKE_SSHD_FAIL_ONCE:-}" = "1" ] && [ ! -e "$FAKE_LOG.sshd_failed" ]; then
   touch "$FAKE_LOG.sshd_failed"
   printf 'simulated sshd validation failure\n' >&2
@@ -804,6 +820,13 @@ if [ "${FAKE_SYSTEMCTL_IS_ACTIVE_FAIL_ONCE:-}" = "1" ] && [ "$1" = "is-active" ]
   touch "$FAKE_LOG.is_active_failed"
   exit 3
 fi
+if [ "${FAKE_SYSTEMCTL_BUS_DOWN:-}" = "1" ]; then
+  printf 'Failed to connect to bus\n' >&2
+  exit 1
+fi
+if [ "${FAKE_SYSTEMCTL_SSH_INACTIVE:-}" = "1" ]; then
+  case "$1" in reload) exit 5 ;; is-active) exit 3 ;; esac
+fi
 if [ "$1" = "restart" ]; then touch "$FAKE_LOG.restarted"; fi
 if [ "$1" = "is-active" ]; then printf 'active\n'; fi
 "#,
@@ -829,6 +852,10 @@ fi
         r#"#!/bin/sh
 set -eu
 printf 'sv args=%s\n' "$*" >> "$FAKE_LOG"
+if [ "${FAKE_SV_DOWN:-}" = "1" ]; then
+  printf 'warning: sshd: unable to open supervise/ok: file does not exist\n'
+  exit 1
+fi
 "#,
     );
     write_executable(
@@ -2501,6 +2528,25 @@ fn termux_owner_creates_and_renews_host_enrollment_under_home() {
     assert!(log.contains("ca token proxy-host --ssh --host"));
     assert!(log.contains("sv args=hup sshd"));
     assert!(!log.contains("systemctl args="));
+
+    // A supervisor that is down is reported once, not on every later run.
+    for (fresh, succeeds) in [("0", false), ("1", true)] {
+        let output = Command::cargo_bin("grafhome-ca")
+            .unwrap()
+            .args(["ssh", "renew", "host", "--quiet", "--config-root"])
+            .arg(&config_root)
+            .env("HOME", &home)
+            .env("PREFIX", &prefix)
+            .env("TERMUX_VERSION", "0.118-test")
+            .env("GRAFHOME_CA_LOCAL_HOST", "proxy-host")
+            .env("PATH", &bin)
+            .env("FAKE_LOG", &fixture.log)
+            .env("FAKE_SV_DOWN", "1")
+            .env("FAKE_CERT_FRESH", fresh)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), succeeds, "fresh={fresh}");
+    }
 }
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -5680,6 +5726,345 @@ fn renew_host_uses_trusted_path_step_when_configured_path_is_missing() {
     );
 }
 
+/// Local material that lets `proxy-host` renew its host certificate.
+#[cfg(unix)]
+fn host_renewal_fixture() -> (tempfile::TempDir, ExecFixture, PathBuf) {
+    let (dir, fixture) = exec_fixture();
+    let material = dir.path().join("server-step/secrets/hosts/proxy-host");
+    fs::create_dir_all(&material).unwrap();
+    fs::write(material.join("provisioner.priv.json"), "private\n").unwrap();
+    fs::write(material.join("renewal-password"), "password\n").unwrap();
+    let root = dir.path().join("server-step/certs/root_ca.crt");
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    fs::write(root, "root\n").unwrap();
+    let certificate = PathBuf::from(format!("{}-cert.pub", fixture.host_key.display()));
+    (dir, fixture, certificate)
+}
+
+#[cfg(unix)]
+fn renew_host_command(fixture: &ExecFixture) -> Command {
+    let mut command = Command::cargo_bin("grafhome-ca").unwrap();
+    command
+        .args(["ssh", "renew", "host", "--host", "proxy-host", "--quiet"])
+        .arg("--config-root")
+        .arg(&fixture.config_root)
+        .env("PATH", prepend_path(&fixture.fake_bin))
+        .env("FAKE_LOG", &fixture.log);
+    command
+}
+
+/// Local material that lets `alice` renew on `ca-host`; returns HOME.
+#[cfg(unix)]
+fn user_renewal_fixture() -> (tempfile::TempDir, ExecFixture, PathBuf) {
+    let (dir, fixture) = exec_fixture();
+    let home = dir.path().join("home");
+    let material = home.join(".config/grafhome-ca/users/alice/hosts/ca-host");
+    fs::create_dir_all(&material).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::write(home.join(".ssh/id_ed25519.pub"), "public\n").unwrap();
+    fs::write(material.join("provisioner.priv.json"), "private\n").unwrap();
+    fs::write(dir.path().join("password"), "user-owned-password\n").unwrap();
+    (dir, fixture, home)
+}
+
+#[cfg(unix)]
+fn renew_user_command(fixture: &ExecFixture, home: &Path) -> Command {
+    let mut command = Command::cargo_bin("grafhome-ca").unwrap();
+    command
+        .args(["ssh", "renew", "user", "--user", "alice"])
+        .args(["--host", "ca-host", "--quiet", "--password-file"])
+        .arg(home.parent().unwrap().join("password"))
+        .arg("--config-root")
+        .arg(&fixture.config_root)
+        .env("HOME", home)
+        .env("PATH", prepend_path(&fixture.fake_bin))
+        .env("FAKE_LOG", &fixture.log);
+    command
+}
+
+/// Take the calls logged so far, so a test can look at one run at a time.
+#[cfg(unix)]
+fn take_log(fixture: &ExecFixture) -> String {
+    let log = fs::read_to_string(&fixture.log).unwrap_or_default();
+    fs::write(&fixture.log, "").unwrap();
+    log
+}
+
+// macOS starts one sshd per connection, so no server keeps an old certificate.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_retries_a_failed_reload_without_the_ca() {
+    for failure in ["FAKE_SSHD_FAIL_ONCE", "FAKE_SYSTEMCTL_RELOAD_FAIL_PAIR"] {
+        let (_dir, fixture, certificate) = host_renewal_fixture();
+        renew_host_command(&fixture)
+            .env(failure, "1")
+            .assert()
+            .failure();
+        assert!(certificate.is_file(), "{failure}");
+        take_log(&fixture);
+
+        // The certificate is fresh and the CA is away; the reload needs neither.
+        configure_unreachable_ca(&fixture);
+        for (run, reloads) in [("second", 1), ("third", 0)] {
+            renew_host_command(&fixture)
+                .args(["--if-enrolled", "--if-reachable"])
+                .env(failure, "1")
+                .env("FAKE_CERT_FRESH", "1")
+                .assert()
+                .success()
+                .stdout("")
+                .stderr("");
+            let log = take_log(&fixture);
+            assert_eq!(
+                log.matches("systemctl args=reload").count(),
+                reloads,
+                "{failure}, {run} run: {log}"
+            );
+            assert!(!log.contains("ca token"), "{failure}, {run} run: {log}");
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_keeps_reporting_a_reload_that_still_fails() {
+    let (_dir, fixture, _) = host_renewal_fixture();
+    for fresh in ["0", "1", "1"] {
+        renew_host_command(&fixture)
+            .env("FAKE_SSHD_FAIL", "1")
+            .env("FAKE_CERT_FRESH", fresh)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "simulated sshd validation failure",
+            ));
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_still_renews_while_a_reload_fails() {
+    // OpenSSH before 9.8 reads the certificate for each connection, so a due
+    // one must be replaced even when the reload cannot work.
+    let (_dir, fixture, certificate) = host_renewal_fixture();
+    for _ in 0..2 {
+        fs::write(&certificate, "due\n").unwrap();
+        renew_host_command(&fixture)
+            .env("FAKE_SSHD_FAIL", "1")
+            .assert()
+            .failure();
+        assert!(
+            fs::read_to_string(&certificate)
+                .unwrap()
+                .starts_with("cert token=")
+        );
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_reports_a_stopped_server_once() {
+    let (_dir, fixture, _) = host_renewal_fixture();
+    renew_host_command(&fixture)
+        .env("FAKE_SYSTEMCTL_SSH_INACTIVE", "1")
+        .assert()
+        .failure();
+    renew_host_command(&fixture)
+        .env("FAKE_SYSTEMCTL_SSH_INACTIVE", "1")
+        .env("FAKE_CERT_FRESH", "1")
+        .assert()
+        .success()
+        .stderr("");
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_retries_after_systemd_could_not_be_reached() {
+    // An unanswered question about the server is not a stopped server.
+    let (_dir, fixture, _) = host_renewal_fixture();
+    renew_host_command(&fixture)
+        .env("FAKE_SYSTEMCTL_BUS_DOWN", "1")
+        .assert()
+        .failure();
+    take_log(&fixture);
+    renew_host_command(&fixture)
+        .env("FAKE_CERT_FRESH", "1")
+        .assert()
+        .success();
+    assert!(take_log(&fixture).contains("systemctl args=reload"));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_reports_both_a_failed_reload_and_a_failed_renewal() {
+    let (_dir, fixture, _) = host_renewal_fixture();
+    let mut failing = renew_host_command(&fixture);
+    failing.env("FAKE_SSHD_FAIL", "1");
+    failing.assert().failure();
+    failing
+        .env("FAKE_STEP_FAIL", "ssh-certificate")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "simulated sshd validation failure",
+        ))
+        .stderr(predicate::str::contains("simulated failure"));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn renew_host_expects_no_reload_when_nothing_was_published() {
+    let (_dir, fixture, certificate) = host_renewal_fixture();
+    renew_host_command(&fixture)
+        .env("FAKE_BLOCK_PUBLISH", &certificate)
+        .assert()
+        .failure();
+    fs::remove_dir(&certificate).unwrap();
+    take_log(&fixture);
+
+    renew_host_command(&fixture)
+        .env("FAKE_CERT_FRESH", "1")
+        .assert()
+        .success();
+    assert!(!take_log(&fixture).contains("systemctl args=reload"));
+}
+
+/// Names that a renewal creates and must take away again.
+#[cfg(unix)]
+fn renewal_leftovers(folder: &Path) -> Vec<String> {
+    fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".grafhome-ca-"))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_signing_keeps_the_live_certificate() {
+    let (dir, fixture, certificate) = host_renewal_fixture();
+    fs::write(&certificate, "old\n").unwrap();
+    let host = renew_host_command(&fixture)
+        .env("FAKE_STEP_TRUNCATE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(fs::read_to_string(&certificate).unwrap(), "old\n");
+    let log = take_log(&fixture);
+    assert!(!log.contains("systemctl args=reload"), "{log}");
+    let material = dir.path().join("server-step/secrets/hosts/proxy-host");
+    assert_eq!(renewal_leftovers(&material), Vec::<String>::new());
+    assert!(
+        !dir.path()
+            .join("server-step/.grafhome-ca-reload-pending")
+            .exists()
+    );
+
+    let (_dir, fixture, home) = user_renewal_fixture();
+    let certificate = home.join(".ssh/id_ed25519-cert.pub");
+    fs::write(&certificate, "old\n").unwrap();
+    let user = renew_user_command(&fixture, &home)
+        .env("FAKE_STEP_TRUNCATE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(fs::read_to_string(&certificate).unwrap(), "old\n");
+    let material = home.join(".config/grafhome-ca/users/alice/hosts/ca-host");
+    assert_eq!(renewal_leftovers(&material), Vec::<String>::new());
+
+    for output in [host, user] {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("simulated write failure"), "{stderr}");
+        assert!(!stderr.contains("token-for-"), "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn renewal_replaces_a_missing_or_damaged_certificate() {
+    // `step ssh needs-renewal` answers 2 for a missing file and 255 for one it
+    // cannot read.
+    for (answer, content) in [("2", None), ("255", Some(""))] {
+        let (_dir, host, host_certificate) = host_renewal_fixture();
+        let (_home_dir, user, home) = user_renewal_fixture();
+        let user_certificate = home.join(".ssh/id_ed25519-cert.pub");
+        for (mut command, certificate) in [
+            (renew_host_command(&host), &host_certificate),
+            (renew_user_command(&user, &home), &user_certificate),
+        ] {
+            if let Some(content) = content {
+                fs::write(certificate, content).unwrap();
+            }
+            command
+                .env("FAKE_NEEDS_RENEWAL_EXIT", answer)
+                .assert()
+                .success();
+            assert!(
+                fs::read_to_string(certificate)
+                    .unwrap()
+                    .starts_with("cert token="),
+                "answer {answer}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn renewal_check_error_does_not_replace_a_readable_certificate() {
+    let (_dir, fixture, certificate) = host_renewal_fixture();
+    fs::write(&certificate, "readable\n").unwrap();
+    renew_host_command(&fixture)
+        .env("FAKE_NEEDS_RENEWAL_EXIT", "255")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("step ssh needs-renewal failed"));
+    assert_eq!(fs::read_to_string(&certificate).unwrap(), "readable\n");
+    assert!(!take_log(&fixture).contains("ca token"));
+}
+
+#[cfg(unix)]
+#[test]
+fn renewal_writes_through_a_symlinked_certificate() {
+    let (_dir, host, host_certificate) = host_renewal_fixture();
+    let (_home_dir, user, home) = user_renewal_fixture();
+    for (renew, link) in [
+        (
+            &(|| renew_host_command(&host)) as &dyn Fn() -> Command,
+            host_certificate,
+        ),
+        (
+            &|| renew_user_command(&user, &home),
+            home.join(".ssh/id_ed25519-cert.pub"),
+        ),
+    ] {
+        let target = link.with_file_name("elsewhere-cert.pub");
+        std::os::unix::fs::symlink("elsewhere-cert.pub", &link).unwrap();
+        // First the link names no file yet, then an existing one.
+        for _ in 0..2 {
+            renew().assert().success();
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert!(
+                fs::read_to_string(&target)
+                    .unwrap()
+                    .starts_with("cert token=")
+            );
+            fs::write(&target, "old\n").unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn renew_host_refuses_a_certificate_path_that_is_no_file() {
+    let (_dir, fixture, certificate) = host_renewal_fixture();
+    fs::create_dir(&certificate).unwrap();
+    renew_host_command(&fixture)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must be a regular file"));
+    assert!(!take_log(&fixture).contains("ca token"));
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn enroll_host_waits_for_grant_and_completes_in_one_invocation() {
@@ -5704,7 +6089,10 @@ fn enroll_host_waits_for_grant_and_completes_in_one_invocation() {
         .arg("proxy-host")
         .env("PATH", prepend_path(&fixture.fake_bin))
         .env("FAKE_LOG", &fixture.log)
-        .env("FAKE_REQUIRE_PRIOR_HOST_CERT_MODE", "1")
+        .env(
+            "FAKE_CHECK_LIVE_CERT_MODE",
+            format!("{}-cert.pub", fixture.host_key.display()),
+        )
         .env("GRAFHOME_CA_INSTALL_ROOT", &install_root)
         .write_stdin(format!("GRANT:{grant}\n"))
         .assert()
@@ -5774,7 +6162,10 @@ fn enroll_host_waits_for_grant_and_completes_in_one_invocation_macos() {
         .arg("proxy-host")
         .env("PATH", prepend_path(&fixture.fake_bin))
         .env("FAKE_LOG", &fixture.log)
-        .env("FAKE_REQUIRE_PRIOR_HOST_CERT_MODE", "1")
+        .env(
+            "FAKE_CHECK_LIVE_CERT_MODE",
+            format!("{}-cert.pub", fixture.host_key.display()),
+        )
         .env("GRAFHOME_CA_INSTALL_ROOT", &install_root)
         .write_stdin(format!("GRANT:{grant}\n"))
         .assert()
@@ -6832,7 +7223,7 @@ fn enroll_user_verifies_renewal_without_replacing_effectively_infinite_cert() {
     );
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("--issuer grafhome-user-616c696365-63612d686f7374"));
-    assert!(log.contains(".grafhome-ca-renewal-check-"));
+    assert!(log.contains(".grafhome-ca-signing-"));
 }
 
 #[cfg(unix)]
@@ -7663,7 +8054,11 @@ fn renew_user_reads_password_from_stdin_and_refreshes_cert() {
         .assert()
         .success()
         .stdout(predicate::str::contains("signed"))
-        .stdout(predicate::str::contains("inspect"));
+        .stdout(predicate::str::contains("inspect"))
+        .stdout(predicate::str::contains(format!(
+            "User certificate: {}",
+            home.join(".ssh/id_ed25519-cert.pub").display()
+        )));
 
     let log = fs::read_to_string(&fixture.log).unwrap();
     assert!(log.contains("--issuer grafhome-user-616c696365-63612d686f7374"));
